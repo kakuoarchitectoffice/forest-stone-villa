@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { gsap } from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
-import { SEEK_EPSILON, smoothVideoTime, videoTimeForProgress } from "../lib/videoScrub";
+import { videoTimeForProgress, videoFrameIndex, frameAlignedTime, shouldReplaceStalledSeek } from "../lib/videoScrub";
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -14,6 +14,7 @@ type ScrollVideoProps = {
   videoSrc: string;
   resetSignal: number;
   onProgressChange: (progress: number) => void;
+  onVideoError?: () => void;
 };
 
 function clampProgress(value: number) {
@@ -32,6 +33,7 @@ export function ScrollVideo({
   videoSrc,
   resetSignal,
   onProgressChange,
+  onVideoError,
 }: ScrollVideoProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const initializedRef = useRef(false);
@@ -60,9 +62,22 @@ export function ScrollVideo({
     let didPrimeVideo = false;
     let seekFrameId: number | null = null;
     let requestedTime: number | null = null;
-    let smoothedTime = video.currentTime;
-    let lastFrameTime: number | null = null;
+    let activeTime: number | null = null;
+    let replacedStalledSeek = false;
+    let seekDirection = 0;
+    let previousSeekTime = video.currentTime;
     let disposed = false;
+    let seekWatchdog: number | null = null;
+    let seekCooldown: number | null = null;
+    let lastSeekAt = -Infinity;
+    const isTouch = window.matchMedia?.("(pointer: coarse)").matches ?? false;
+    let promotedPreload = preload === "auto";
+
+    const promotePreload = () => {
+      if (promotedPreload) return;
+      promotedPreload = true;
+      video.preload = "auto";
+    };
 
     const prepareVideoForMobile = () => {
       video.muted = true;
@@ -87,7 +102,7 @@ export function ScrollVideo({
     };
 
     const markFrameReady = () => {
-      if (hasFirstFrameRef.current) {
+      if (disposed || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || hasFirstFrameRef.current) {
         return;
       }
 
@@ -95,61 +110,99 @@ export function ScrollVideo({
       setHasFirstFrame(true);
     };
 
+    const issueSeek = (target: number, now: number) => {
+      try {
+        const from = activeTime ?? video.currentTime;
+        seekDirection = Math.sign(target - from) || seekDirection;
+        previousSeekTime = from;
+        activeTime = target;
+        lastSeekAt = now;
+        video.currentTime = target;
+        return true;
+      } catch {
+        activeTime = null;
+        return false;
+      }
+    };
+
     const flushSeek = (now: number) => {
       seekFrameId = null;
+      if (disposed || requestedTime === null || document.hidden ||
+          video.readyState < HTMLMediaElement.HAVE_METADATA) return;
 
-      if (disposed || requestedTime === null || document.hidden) {
-        lastFrameTime = null;
+      const target = frameAlignedTime(requestedTime, video.duration);
+      if (video.seeking) {
+        if (activeTime !== null && !replacedStalledSeek &&
+            shouldReplaceStalledSeek(lastSeekAt, now, activeTime, target,
+              video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA,
+              seekDirection, previousSeekTime)) {
+          // Only one supersession while the decoder is busy. Repeatedly
+          // interrupting a range request can starve Safari of usable frames.
+          replacedStalledSeek = true;
+          issueSeek(target, now);
+        }
+        armSeekWatchdog();
         return;
       }
 
-      const elapsed = lastFrameTime === null ? 1000 / 60 : now - lastFrameTime;
-      lastFrameTime = now;
-      smoothedTime = smoothVideoTime(smoothedTime, requestedTime, elapsed);
+      activeTime = null;
+      replacedStalledSeek = false;
+      if (videoFrameIndex(video.currentTime) === videoFrameIndex(target)) return;
+      const remaining = 1000 / 30 - (now - lastSeekAt);
+      if (remaining > 0.001) {
+        if (seekCooldown === null) seekCooldown = window.setTimeout(() => {
+          seekCooldown = null;
+          flushSeek(performance.now());
+        }, remaining);
+        return;
+      }
+      if (issueSeek(target, now)) armSeekWatchdog();
+    };
 
-      // Only one decode at a time. Read the browser's actual state rather than
-      // holding a lock that can remain stuck after a missed seeked event.
-      if (!video.seeking && video.readyState >= HTMLMediaElement.HAVE_METADATA &&
-          Math.abs(video.currentTime - smoothedTime) >= SEEK_EPSILON) {
-        try {
-          video.currentTime = smoothedTime;
-        } catch (error) {
-          console.warn("Unable to seek scroll video.", error);
+    const armSeekWatchdog = () => {
+      if (seekWatchdog !== null || disposed) return;
+      seekWatchdog = window.setTimeout(() => {
+        seekWatchdog = null;
+        if (!disposed && !document.hidden && requestedTime !== null) {
+          requestSeek(requestedTime);
         }
-      }
-
-      if (video.seeking || Math.abs(video.currentTime - requestedTime) >= SEEK_EPSILON) {
-        seekFrameId = window.requestAnimationFrame(flushSeek);
-      } else {
-        lastFrameTime = null;
-      }
+      }, 160);
     };
 
     const requestSeek = (nextTime: number) => {
       requestedTime = nextTime;
-
-      if (seekFrameId !== null || disposed || document.hidden) {
+      if (seekFrameId !== null || seekCooldown !== null || disposed || document.hidden) return;
+      if (video.seeking && (replacedStalledSeek || performance.now() - lastSeekAt < 140)) {
+        armSeekWatchdog();
         return;
       }
-
       seekFrameId = window.requestAnimationFrame(flushSeek);
     };
 
     const handleSeeked = () => {
+      if (seekWatchdog !== null) window.clearTimeout(seekWatchdog);
+      seekWatchdog = null;
+      activeTime = null;
+      replacedStalledSeek = false;
       markFrameReady();
       requestSeek(requestedTime ?? video.currentTime);
     };
 
     const resetToStart = () => {
       requestedTime = 0;
+      lastSeekAt = -Infinity;
+      if (seekCooldown !== null) window.clearTimeout(seekCooldown);
+      seekCooldown = null;
+      if (seekWatchdog !== null) window.clearTimeout(seekWatchdog);
+      seekWatchdog = null;
 
       if (seekFrameId !== null) {
         window.cancelAnimationFrame(seekFrameId);
         seekFrameId = null;
       }
 
-      smoothedTime = 0;
-      lastFrameTime = null;
+      activeTime = null;
+      replacedStalledSeek = false;
       video.pause();
 
       try {
@@ -181,8 +234,8 @@ export function ScrollVideo({
       const initialProgress = getScrollProgress();
 
       onProgressChange(initialProgress);
-      smoothedTime = videoTimeForProgress(duration, initialProgress);
-      requestSeek(smoothedTime);
+      if (initialProgress >= 0.004) promotePreload();
+      requestSeek(videoTimeForProgress(duration, initialProgress));
 
       trigger = ScrollTrigger.create({
         id: "villa-scroll-video",
@@ -193,11 +246,13 @@ export function ScrollVideo({
         onUpdate: (self) => {
           const progress = clampProgress(self.progress);
           onProgressChange(progress);
+          if (progress >= 0.004) promotePreload();
           requestSeek(videoTimeForProgress(duration, progress));
         },
         onRefresh: (self) => {
           const progress = clampProgress(self.progress);
           onProgressChange(progress);
+          if (progress >= 0.004) promotePreload();
           requestSeek(videoTimeForProgress(duration, progress));
         },
       });
@@ -206,17 +261,17 @@ export function ScrollVideo({
     };
 
     const primeVideoDecode = () => {
-      if (didPrimeVideo || isPrimingVideo || hasVideoError) {
+      promotePreload();
+      if (disposed || didPrimeVideo || isPrimingVideo || hasVideoError ||
+          video.seeking || (isTouch && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)) {
         return;
       }
 
       prepareVideoForMobile();
       isPrimingVideo = true;
 
-      if (video.readyState < HTMLMediaElement.HAVE_METADATA) {
-        video.load();
-      }
-
+      // Setting src already starts loading. Calling load() during an early
+      // gesture aborts that request and can discard buffered video on slow links.
       const playPromise = video.play();
 
       if (!playPromise) {
@@ -244,13 +299,18 @@ export function ScrollVideo({
 
     const handleError = () => {
       setHasVideoError(true);
+      onVideoError?.();
     };
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
+        if (seekCooldown !== null) window.clearTimeout(seekCooldown);
+        seekCooldown = null;
+        if (seekWatchdog !== null) window.clearTimeout(seekWatchdog);
+        seekWatchdog = null;
         if (seekFrameId !== null) window.cancelAnimationFrame(seekFrameId);
         seekFrameId = null;
-        lastFrameTime = null;
+
       } else if (Number.isFinite(video.duration)) {
         requestSeek(videoTimeForProgress(video.duration, getScrollProgress()));
       }
@@ -268,12 +328,8 @@ export function ScrollVideo({
     window.addEventListener("pointerdown", primeVideoDecode, { passive: true });
     window.addEventListener("scroll", primeVideoDecode, { passive: true });
 
-    try {
-      video.load();
-    } catch (error) {
-      console.warn("Unable to load scroll video.", error);
-    }
-
+    // Let the media element's src/preload selection run once. React StrictMode
+    // and effect restarts must not restart an in-flight media download.
     if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
       initializeScrollTrigger();
     }
@@ -284,6 +340,12 @@ export function ScrollVideo({
 
     return () => {
       disposed = true;
+      if (seekCooldown !== null) window.clearTimeout(seekCooldown);
+      seekCooldown = null;
+      if (seekWatchdog !== null) window.clearTimeout(seekWatchdog);
+      seekWatchdog = null;
+      // Cancel pending gesture playback as well as any active playback.
+      video.pause();
       resetToStartRef.current = () => undefined;
       initializedRef.current = false;
       video.removeEventListener("loadedmetadata", initializeScrollTrigger);
@@ -301,7 +363,7 @@ export function ScrollVideo({
       }
       trigger?.kill();
     };
-  }, [disabled, hasVideoError, onProgressChange, scrollAreaRef, videoSrc]);
+  }, [disabled, hasVideoError, onProgressChange, onVideoError, scrollAreaRef, videoSrc]);
 
   useEffect(() => {
     if (resetSignal === 0 || disabled) {
@@ -318,17 +380,18 @@ export function ScrollVideo({
       <video
         ref={videoRef}
         className="scroll-video"
-        src={videoSrc}
+        src={disabled ? undefined : videoSrc}
         poster={posterSrc}
         muted
         playsInline
-        preload={preload}
+        preload={disabled ? "none" : preload}
       />
       <img
         className={`poster-fallback${showPoster ? " is-visible" : ""}`}
         src={posterSrc}
         alt=""
         decoding="async"
+        fetchPriority="high"
       />
     </div>
   );

@@ -41,6 +41,17 @@ jobs:
           cat .github/assets/company-profile.part-* | base64 --decode > "public/assets/documents/KAKUO AI Company Profile.pdf"
           echo '6bc6ed02242d976af1c45907f853fa0688f60dce1aec17c8de0fdab5ea83ec7b  public/assets/documents/KAKUO AI Company Profile.pdf' | sha256sum --check
 
+      - name: Prepare 30 fps portrait video
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -F 'libx264' >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          original=public/assets/videos/villa_walkthrough-mobile-hq-g8.mp4
+          portrait=public/assets/videos/villa-portrait-30-g5.mp4
+          bash scripts/export-mobile-30fps.sh "$original" "$portrait"
+          test "$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate,nb_frames -of csv=p=0 "$portrait")" = "30/1,1382"
+
       - name: Build
         run: pnpm build
 

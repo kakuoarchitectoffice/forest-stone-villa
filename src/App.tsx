@@ -32,7 +32,9 @@ function getSceneIndex(progress: number) {
 }
 
 function usePrefersReducedMotion() {
-  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(() =>
+    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -116,6 +118,19 @@ function useResponsiveAsset(desktopSrc: string, mobileSrc: string) {
   return useMobileAsset ? mobileSrc : desktopSrc;
 }
 
+function usePortraitScrub() {
+  const query = "(max-width: 760px) and (max-aspect-ratio: 4/5)";
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  return matches;
+}
+
 function useDesktopVideoAsset() {
   return useMemo(() => {
     if (typeof window === "undefined") {
@@ -146,6 +161,16 @@ function App() {
   const [activeIndex, setActiveIndex] = useState(0);
   const [videoResetSignal, setVideoResetSignal] = useState(0);
 
+  const portrait = usePortraitScrub();
+  const [portraitFailed, setPortraitFailed] = useState(false);
+  const fallbackPortrait = useCallback(() => setPortraitFailed(true), []);
+  // Ignore Safari's address-bar resizing on this mobile track. The existing
+  // viewport hook still explicitly refreshes after a rotation or major resize.
+  useEffect(() => {
+    if (!portrait || !window.matchMedia("(pointer: coarse)").matches) return;
+    ScrollTrigger.config({ ignoreMobileResize: true });
+    return () => ScrollTrigger.config({ ignoreMobileResize: false });
+  }, [portrait]);
   useViewportHeightVariable();
 
   useEffect(() => {
@@ -174,11 +199,16 @@ function App() {
     [],
   );
   const posterSrc = useResponsiveAsset(desktopPosterSrc, mobilePosterSrc);
-  const videoSrc = useResponsiveAsset(desktopVideoSrc, mobileVideoSrc);
+  const responsiveVideoSrc = useResponsiveAsset(desktopVideoSrc, mobileVideoSrc);
+  const usesPortraitVideo = portrait && !portraitFailed;
+  const videoSrc = usesPortraitVideo
+    ? assetPath("assets/videos/villa-portrait-30-g5.mp4")
+    : responsiveVideoSrc;
   const activeScene = scenes[activeIndex] ?? scenes[0];
 
   const updateProgress = useCallback((nextProgress: number) => {
-    document.documentElement.style.setProperty("--scroll-progress", String(nextProgress));
+    const progressBar = scrollAreaRef.current?.firstElementChild as HTMLElement | null | undefined;
+    progressBar?.style.setProperty("--scroll-progress", String(nextProgress));
 
     const nextIndex = getSceneIndex(nextProgress);
     if (nextIndex !== activeIndexRef.current) {
@@ -188,13 +218,13 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (prefersReducedMotion) {
+    if (prefersReducedMotion || window.matchMedia("(pointer: coarse)").matches) {
       return undefined;
     }
 
     const lenis = new Lenis({
       smoothWheel: true,
-      lerp: 0.06,
+      lerp: 0.13,
     });
 
     const raf = (time: number) => {
@@ -261,7 +291,7 @@ function App() {
     (targetY: number) => {
       if (lenisRef.current && !prefersReducedMotion) {
         lenisRef.current.scrollTo(targetY, {
-          duration: 1.25,
+          duration: 0.75,
           easing: (time: number) => 1 - Math.pow(1 - time, 3),
         });
         return;
@@ -300,7 +330,7 @@ function App() {
 
     if (lenisRef.current && !prefersReducedMotion) {
       lenisRef.current.scrollTo(contactRef.current, {
-        duration: 1.35,
+        duration: 0.85,
         easing: (time: number) => 1 - Math.pow(1 - time, 3),
       });
       return;
@@ -356,9 +386,11 @@ function App() {
   return (
     <div className={`app-shell${prefersReducedMotion ? " is-reduced-motion" : ""}`}>
       <ScrollVideo
+        key={usesPortraitVideo ? "portrait-30fps" : "default"}
+        onVideoError={usesPortraitVideo ? fallbackPortrait : undefined}
         disabled={prefersReducedMotion}
         posterSrc={posterSrc}
-        preload="auto"
+        preload={videoSrc === mobileVideoSrc ? "metadata" : "auto"}
         scrollAreaRef={scrollAreaRef}
         videoSrc={videoSrc}
         resetSignal={videoResetSignal}

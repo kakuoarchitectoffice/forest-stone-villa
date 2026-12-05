@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/lib/videoScrub.ts', import.meta.ur
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext },
 });
-const { smoothVideoTime, videoTimeForProgress, SEEK_EPSILON } = await import(
+const { smoothVideoTime, videoTimeForProgress, SEEK_EPSILON, shouldReplaceStalledSeek } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 );
 
@@ -54,4 +54,14 @@ test('progress is bounded and the last seek remains on a valid video frame', () 
   assert.equal(videoTimeForProgress(46, 0.5), 23);
   assert.equal(videoTimeForProgress(46, 1), 46 - 1 / 30);
   assert.equal(videoTimeForProgress(46, 2), 46 - 1 / 30);
+});
+
+test('stale network seek can be skipped without pre-empting healthy or tiny seeks', () => {
+  const schedule = (age, latest, cold) => shouldReplaceStalledSeek(1000, 1000 + age, 5, latest, cold, 1, 2);
+  assert.equal(schedule(80, 10, true), false);
+  assert.equal(schedule(160, 10, false), false);
+  assert.equal(schedule(160, 10, true), true);
+  assert.equal(schedule(160, 5.1, true), false);
+  assert.equal(schedule(160, 1, false), true);
+  assert.equal(schedule(241, 10, false), true);
 });
