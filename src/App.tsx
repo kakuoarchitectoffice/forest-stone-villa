@@ -118,8 +118,7 @@ function useResponsiveAsset(desktopSrc: string, mobileSrc: string) {
   return useMobileAsset ? mobileSrc : desktopSrc;
 }
 
-function usePortraitScrub() {
-  const query = "(max-width: 760px) and (max-aspect-ratio: 4/5)";
+function useMediaMatch(query: string) {
   const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
   useEffect(() => {
     const media = window.matchMedia(query);
@@ -127,7 +126,7 @@ function usePortraitScrub() {
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
-  }, []);
+  }, [query]);
   return matches;
 }
 
@@ -161,7 +160,13 @@ function App() {
   const [activeIndex, setActiveIndex] = useState(0);
   const [videoResetSignal, setVideoResetSignal] = useState(0);
 
-  const portrait = usePortraitScrub();
+  const portrait = useMediaMatch("(max-width: 760px) and (max-aspect-ratio: 4/5)");
+  // Use the more seekable encoding only on desktop Chrome-class browsers.
+  const desktopPointer = useMediaMatch("(min-width: 761px) and (hover: hover) and (pointer: fine)");
+  const desktopChrome = /(?:Chrome|Chromium)\//.test(window.navigator.userAgent) &&
+    !/(?:Android|Mobile)\b/.test(window.navigator.userAgent);
+  const [desktopScrubFailed, setDesktopScrubFailed] = useState(false);
+  const fallbackDesktop = useCallback(() => setDesktopScrubFailed(true), []);
   const [portraitFailed, setPortraitFailed] = useState(false);
   const fallbackPortrait = useCallback(() => setPortraitFailed(true), []);
   // Ignore Safari's address-bar resizing on this mobile track. The existing
@@ -201,9 +206,13 @@ function App() {
   const posterSrc = useResponsiveAsset(desktopPosterSrc, mobilePosterSrc);
   const responsiveVideoSrc = useResponsiveAsset(desktopVideoSrc, mobileVideoSrc);
   const usesPortraitVideo = portrait && !portraitFailed;
+  const usesDesktopScrub = desktopPointer && desktopChrome && !desktopScrubFailed &&
+    responsiveVideoSrc === desktopVideoSrc;
   const videoSrc = usesPortraitVideo
     ? assetPath("assets/videos/villa-portrait-30-g5.mp4")
-    : responsiveVideoSrc;
+    : usesDesktopScrub
+      ? desktopVideoSrc.replace(/-g8\.mp4$/, "-g4.mp4")
+      : responsiveVideoSrc;
   const activeScene = scenes[activeIndex] ?? scenes[0];
 
   const updateProgress = useCallback((nextProgress: number) => {
@@ -386,8 +395,8 @@ function App() {
   return (
     <div className={`app-shell${prefersReducedMotion ? " is-reduced-motion" : ""}`}>
       <ScrollVideo
-        key={usesPortraitVideo ? "portrait-30fps" : "default"}
-        onVideoError={usesPortraitVideo ? fallbackPortrait : undefined}
+        key={usesPortraitVideo ? "portrait-30fps" : usesDesktopScrub ? "desktop-chrome-g4" : "default"}
+        onVideoError={usesPortraitVideo ? fallbackPortrait : usesDesktopScrub ? fallbackDesktop : undefined}
         disabled={prefersReducedMotion}
         posterSrc={posterSrc}
         preload={videoSrc === mobileVideoSrc ? "metadata" : "auto"}
